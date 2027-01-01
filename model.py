@@ -400,8 +400,41 @@ def reduce_shards(cluster, out, t, axis, op="sum"):
     # 步骤 4：返回位于 device 0 的单卡张量 handle
     return handle(out, out_shape, "single", device=0)
 
-# Step 9 - matmul_shards (not yet solved)
-# TODO: implement
+# Step 9 - matmul_shards
+import numpy as np  # 导入 NumPy（矩阵乘法通过 @ 运算符在 ndarray 上执行）
+
+
+def matmul_shards(cluster, out, x, w):
+    """Multiply row-sharded x by replicated w on every device; return the result's handle."""
+    # 1. 合法性校验（所有检查必须在任何数据拷贝或内核执行之前完成）
+    if x["layout"] != "sharded":  # 输入 x 必须是分片布局，否则报错
+        raise ValueError(f"x must be sharded, got layout={x['layout']!r}")
+    if w["layout"] not in ("replicated", "single"):  # 权重 w 只能是 replicated 或 single，sharded 直接报错
+        raise ValueError(f"w must be 'replicated' or 'single', got layout={w['layout']!r}")
+    if len(x["shape"]) != 2 or len(w["shape"]) != 2:  # 确保两个操作数均为二维矩阵
+        raise ValueError(f"matmul_shards requires 2D tensors, got {x['shape']} and {w['shape']}")
+    if x["shape"][1] != w["shape"][0]:  # 检查矩阵乘法内维 d 是否匹配
+        raise ValueError(
+            f"Inner dimensions do not match: x has shape {x['shape']}, w has shape {w['shape']}"
+        )
+
+    # 2. 对齐布局：确保 x 按行（axis=0）分片，w 在每张卡上都有完整副本
+    if x["axis"] == 1:  # 若 x 当前按列分片，先按默认边界重切为按行分片（原地更新 x）
+        reshard(cluster, x, 0)
+
+    if w["layout"] == "single":  # 若 w 仅在单卡上，则复制到集群所有设备并原地更新其 handle
+        replicate(cluster, w["name"], home=w["device"])
+        w["layout"] = "replicated"
+        w["device"] = None
+
+    # 3. 在每个设备上执行本地矩阵乘法（空分片 (0, d) @ (d, m) 会自然得到 (0, m) 空数组）
+    x_name, w_name = x["name"], w["name"]  # 取出两个操作数在各设备上的 buffer 名称
+    for device in cluster.devices:         # 遍历所有设备，各自计算本卡负责的输出行
+        device.run(out, lambda a, b: a @ b, x_name, w_name)
+
+    # 4. 构造并返回输出张量的 handle（形状为 (n, m)，沿 axis=0 分片，复用 x 的分片边界）
+    out_shape = (x["shape"][0], w["shape"][1])
+    return handle(out, out_shape, "sharded", axis=0, bounds=list(x["bounds"]))
 
 # Step 10 - place_graph (not yet solved)
 # TODO: implement
