@@ -148,8 +148,56 @@ def replicate(cluster, name, home=0):
 
     return handle(name, shape, "replicated")
 
-# Step 5 - gather (not yet solved)
-# TODO: implement
+# Step 5 - gather
+import numpy as np
+
+
+def gather(cluster, t, home=0):
+    """Bring the tensor behind handle t back to device home as one buffer; update and return t."""
+    name = t["name"]
+    layout = t["layout"]
+    n_devices = len(cluster.devices)
+
+    if layout == "sharded":
+        axis = t["axis"]
+        input_names = []
+        temps = []
+
+        for i in range(n_devices):
+            if i == home:
+                input_names.append(name)
+            else:
+                tmp = f"{name}@{i}"
+                cluster.copy(i, home, name, dst_name=tmp)
+                cluster.devices[i].free(name)
+                input_names.append(tmp)
+                temps.append(tmp)
+
+        cluster.devices[home].run(
+            name,
+            lambda *parts: np.concatenate(parts, axis=axis),
+            *input_names,
+        )
+
+        for tmp in temps:
+            cluster.devices[home].free(tmp)
+
+    elif layout == "replicated":
+        for i in range(n_devices):
+            if i != home:
+                cluster.devices[i].free(name)
+
+    elif layout == "single":
+        src = t["device"]
+        if src != home:
+            cluster.copy(src, home, name)
+            cluster.devices[src].free(name)
+
+    t["layout"] = "single"
+    t["axis"] = None
+    t["bounds"] = None
+    t["device"] = home
+    return t
 
 # Step 6 - reshard (not yet solved)
 # TODO: implement
