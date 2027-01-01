@@ -199,8 +199,87 @@ def gather(cluster, t, home=0):
     t["device"] = home
     return t
 
-# Step 6 - reshard (not yet solved)
-# TODO: implement
+# Step 6 - reshard
+import numpy as np  # 导入 NumPy，用于数组拼接与创建空数组
+
+
+def reshard(cluster, t, axis, bounds=None):
+    """Recut the sharded tensor behind t along axis with the given bounds; update and return t."""
+    # 检查张量当前是否为分片布局，非分片布局无法执行 reshard，直接抛出 ValueError
+    if t["layout"] != "sharded":
+        raise ValueError(f"reshard requires a sharded tensor, got layout={t['layout']!r}")
+
+    name = t["name"]              # 取出张量在各设备上的 buffer 名称
+    shape = t["shape"]            # 取出完整张量的全局形状
+    ndim = len(shape)             # 计算张量的维度数
+    n_devices = len(cluster.devices)  # 获取集群中的设备总数
+
+    # 若传入负轴索引（如 -1），转换为对应的非负轴索引
+    if axis < 0:
+        axis += ndim
+
+    # 若未显式指定目标切分边界，则按默认均衡规则计算每个设备的 (start, stop)
+    if bounds is None:
+        bounds = shard_bounds(shape[axis], n_devices)
+    else:
+        bounds = list(bounds)     # 转为 list，确保与 t["bounds"] 的类型一致便于比较和存储
+
+    old_axis = t["axis"]          # 记录重切前的分片轴
+    old_bounds = t["bounds"]      # 记录重切前各设备的分片边界
+
+    # 如果目标分片轴和边界与当前完全一致，无需任何数据搬运，直接返回原 handle
+    if old_axis == axis and old_bounds == bounds:
+        return t
+
+    # 为每个目标设备 j 准备一个列表，记录阶段一收到的临时块名称（按源设备 i 升序）
+    received = [[] for _ in range(n_devices)]
+
+    # 阶段一：仅读取旧分片并把重叠数据块拷贝到目标设备的临时缓冲，绝不覆盖旧的 name
+    for j, (dst_start, dst_stop) in enumerate(bounds):          # 按顺序遍历每个目标设备 j 及其目标区间
+        for i, (src_start, src_stop) in enumerate(old_bounds):  # 按顺序遍历每个源设备 i 及其源区间
+            if old_axis == axis:
+                # 同轴重切：求源区间 [src_start, src_stop) 与目标区间 [dst_start, dst_stop) 的交集
+                lo = max(src_start, dst_start)
+                hi = min(src_stop, dst_stop)
+                if lo >= hi:
+                    continue  # 交集为空，说明源分片 i 不包含目标分片 j 需要的数据，跳过
+                # 将全局交集区间转换为源分片 i 内部的局部切片坐标
+                region = axis_slice(ndim, old_axis, lo - src_start, hi - src_start)
+            else:
+                # 跨轴重切：若源分片或目标分片任一为空，则交集块为空，跳过
+                if src_start == src_stop or dst_start == dst_stop:
+                    continue
+                # 源分片在新的 axis 维度上是完整的，因此局部切片区间直接等于全局目标区间 [dst_start, dst_stop)
+                region = axis_slice(ndim, axis, dst_start, dst_stop)
+
+            tmp_name = f"{name}@{i}"  # 构造临时缓冲名，区分来自不同源设备 i 的数据块
+            # 将源设备 i 上对应的 region 拷贝到目标设备 j 的 tmp_name（i == j 时同卡拷贝不计通信量）
+            cluster.copy(i, j, name, dst_name=tmp_name, region=region)
+            received[j].append(tmp_name)  # 记录目标设备 j 收到的临时块名，供阶段二拼接使用
+
+    # 阶段二：所有块都拷贝完毕后，在各目标设备上沿 old_axis 拼接成新分片并释放临时缓冲
+    for j, (dst_start, dst_stop) in enumerate(bounds):  # 按顺序遍历每个目标设备 j
+        blocks = received[j]                            # 取出设备 j 在阶段一收到的所有临时块名
+        if blocks:
+            # 收到至少一个块：运行一次 kernel，按源设备顺序沿 old_axis 拼接并覆盖写入 name
+            cluster.devices[j].run(
+                name,
+                lambda *parts: np.concatenate(parts, axis=old_axis),
+                *blocks,
+            )
+            # 拼接完成后释放所有临时块，防止显存泄漏
+            for blk in blocks:
+                cluster.devices[j].free(blk)
+        else:
+            # 未收到任何块（说明目标分片长度为 0）：构造新轴长度为 0 的空数组形状
+            empty_shape = list(shape)
+            empty_shape[axis] = dst_stop - dst_start
+            # 直接用 alloc 写入空 buffer，不执行拼接 kernel
+            cluster.devices[j].alloc(name, np.empty(empty_shape, dtype=np.float64))
+
+    t["axis"] = axis        # 原地更新 handle 的分片轴为新轴
+    t["bounds"] = bounds    # 原地更新 handle 的分片边界为新边界
+    return t                # 返回更新后的 handle
 
 # Step 7 - map_shards (not yet solved)
 # TODO: implement
