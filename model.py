@@ -525,8 +525,44 @@ def place_graph(kernels, inputs, n_devices, mem_limit):
 
     return best_result
 
-# Step 11 - allreduce_sum (not yet solved)
-# TODO: implement
+# Step 11 - allreduce_sum
+import numpy as np  # 保持与 starter 模板一致的导入
+
+
+def allreduce_sum(cluster, name, out=None):
+    """Leave the sum of every device's buffer on every device; return the bytes moved."""
+    target = name if out is None else out   # 未指定 out 时默认覆盖原 buffer 名 name
+    start_bytes = cluster.bytes_moved       # 记录调用前的累计通信字节数，用于计算本次开销
+    n_devices = len(cluster.devices)        # 获取集群中的设备总数
+
+    # 1. Gather 阶段：将所有 i >= 1 号设备上的 name 按顺序拷贝到 0 号设备的临时缓冲 f"{name}@{i}"
+    temps = []                              # 记录 0 号设备上创建的临时缓冲名
+    for i in range(1, n_devices):           # 按设备索引升序遍历除 0 号外的其他设备
+        tmp = f"{name}@{i}"                 # 构造临时缓冲名，避免覆盖 0 号设备自身的 name
+        cluster.copy(i, 0, name, dst_name=tmp)  # 从设备 i 拷贝到设备 0
+        temps.append(tmp)                   # 记录以便求和后释放
+
+    # 定义严格从左到右折叠的求和函数：((g0 + g1) + g2) + ...
+    def fold_sum(*parts):
+        acc = parts[0]                      # 以 0 号设备的局部梯度作为累加初值
+        for p in parts[1:]:                 # 按设备顺序依次向右累加，保证浮点舍入顺序确定
+            acc = acc + p
+        return acc
+
+    # 2. Reduce 阶段：在 0 号设备上运行一次求和内核（即使单卡集群也会执行），结果存入 target
+    input_names = [name] + temps            # 按设备顺序 [0, 1, ..., k-1] 排列所有输入缓冲名
+    cluster.devices[0].run(target, fold_sum, *input_names)
+
+    # 3. 清理阶段：释放 0 号设备上所有的临时缓冲，避免显存泄漏
+    for tmp in temps:
+        cluster.devices[0].free(tmp)
+
+    # 4. Broadcast 阶段：将 0 号设备上的最终求和结果 target 按顺序广播到其余所有设备
+    for i in range(1, n_devices):
+        cluster.copy(0, i, target)
+
+    # 返回本次 all-reduce 实际跨设备搬运的字节总数
+    return cluster.bytes_moved - start_bytes
 
 # Step 12 - train_step (not yet solved)
 # TODO: implement
