@@ -90,8 +90,20 @@ class Cluster:
             "peak": [d.peak for d in self.devices],
         }
 
-# Step 3 - shard_bounds (not yet solved)
-# TODO: implement
+# Step 3 - shard_bounds
+import numpy as np
+
+
+def shard_bounds(n, k):
+    """Split 0..n-1 into k contiguous shards whose sizes differ by at most one."""
+    q, r = divmod(n, k)
+    bounds = []
+    start = 0
+    for i in range(k):
+        stop = start + q + (1 if i < r else 0)
+        bounds.append((start, stop))
+        start = stop
+    return bounds
 
 # Step 4 - scatter (not yet solved)
 # TODO: implement
