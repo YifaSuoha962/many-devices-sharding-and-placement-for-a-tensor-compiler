@@ -436,8 +436,94 @@ def matmul_shards(cluster, out, x, w):
     out_shape = (x["shape"][0], w["shape"][1])
     return handle(out, out_shape, "sharded", axis=0, bounds=list(x["bounds"]))
 
-# Step 10 - place_graph (not yet solved)
-# TODO: implement
+# Step 10 - place_graph
+from itertools import product  # 导入 product，用于按字典序枚举所有可能的设备分配方案
+import numpy as np             # 保持与 starter 模板一致的导入
+
+
+def place_graph(kernels, inputs, n_devices, mem_limit):
+    """Place every kernel on a device with the fewest bytes copied under the memory limit."""
+    # 1. 初始化基础显存占用与输入张量的元信息（归属设备 home 与字节数）
+    base_memory = [0] * n_devices  # 记录每个设备仅存放初始 inputs 时的显存占用
+    base_home = {}                 # buffer 名 -> 初始归属设备
+    base_bytes = {}                # buffer 名 -> 字节大小
+
+    for name, info in inputs.items():
+        d = info["device"]
+        b = info["bytes"]
+        base_home[name] = d
+        base_bytes[name] = b
+        base_memory[d] += b
+
+    # 如果初始输入本身就已经超出任意设备的显存上限，则不存在合法方案
+    if any(m > mem_limit for m in base_memory):
+        return None
+
+    best_result = None      # 记录当前最优合法方案的返回字典
+    best_bytes = None       # 记录当前最优方案的最小通信字节数
+
+    # 2. 按字典序枚举所有设备分配方案（元组从左到右递增，因此首次达到最小通信量的方案自动满足 tie-break）
+    for placement in product(range(n_devices), repeat=len(kernels)):
+        memory = list(base_memory)  # 拷贝初始显存状态
+        home = dict(base_home)      # 拷贝 buffer 归属表
+        buf_bytes = dict(base_bytes)  # 拷贝 buffer 大小表
+        # 记录每个设备上当前已存在的 buffer 集合（初始仅包含归属在该设备的 inputs）
+        on_device = [set() for _ in range(n_devices)]
+        for name, d in base_home.items():
+            on_device[d].add(name)
+
+        bytes_moved = 0   # 当前方案累计跨设备拷贝字节数
+        schedule = []     # 当前方案的执行与拷贝调度序列
+        valid = True      # 标记当前方案是否满足显存限制且有希望优于当前最优解
+
+        # 3. 按依赖顺序模拟执行每个 kernel
+        for kernel, dst in zip(kernels, placement):
+            k_name = kernel["name"]
+            k_bytes = kernel["bytes"]
+
+            # 按 kernel["inputs"] 的顺序检查每个输入是否已在目标设备 dst 上
+            for inp in kernel["inputs"]:
+                if inp not in on_device[dst]:
+                    src = home[inp]       # 始终从该 buffer 的 home 设备发起拷贝
+                    size = buf_bytes[inp]
+                    memory[dst] += size   # 目标设备显存增加（不释放）
+                    if memory[dst] > mem_limit:
+                        valid = False     # 超出显存上限，剪枝
+                        break
+                    bytes_moved += size
+                    # 若累计通信量已不小于当前最优解，由于通信量非负，不可能更优，直接剪枝
+                    if best_bytes is not None and bytes_moved >= best_bytes:
+                        valid = False
+                        break
+                    on_device[dst].add(inp)                    # 标记该 buffer 已驻留于 dst，后续 kernel 复用
+                    schedule.append(("copy", inp, src, dst))   # 在首个需要它的 kernel 前插入拷贝指令
+
+            if not valid:
+                break
+
+            # 为当前 kernel 的输出在设备 dst 上分配显存
+            memory[dst] += k_bytes
+            if memory[dst] > mem_limit:
+                valid = False
+                break
+
+            # 注册输出 buffer 的 home、大小与驻留状态，并记录运行指令
+            home[k_name] = dst
+            buf_bytes[k_name] = k_bytes
+            on_device[dst].add(k_name)
+            schedule.append(("run", k_name, dst))
+
+        # 4. 仅当方案合法且通信字节数严格更小时更新最优解（自然保证字典序最小的 tie-break）
+        if valid and (best_bytes is None or bytes_moved < best_bytes):
+            best_bytes = bytes_moved
+            best_result = {
+                "assignment": {k["name"]: d for k, d in zip(kernels, placement)},
+                "bytes_moved": bytes_moved,
+                "memory": memory,
+                "schedule": schedule,
+            }
+
+    return best_result
 
 # Step 11 - allreduce_sum (not yet solved)
 # TODO: implement
