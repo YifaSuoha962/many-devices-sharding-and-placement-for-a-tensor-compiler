@@ -564,6 +564,46 @@ def allreduce_sum(cluster, name, out=None):
     # 返回本次 all-reduce 实际跨设备搬运的字节总数
     return cluster.bytes_moved - start_bytes
 
-# Step 12 - train_step (not yet solved)
-# TODO: implement
+# Step 12 - train_step
+import numpy as np  # 保持与 starter 模板一致的导入
+
+
+def train_step(cluster, x, y, w, lr):
+    """One data-parallel gradient step for the linear model; returns the loss before the update."""
+    n = x["shape"][0]           # 全局样本总数 n（注意：必须用全局 n 而非单卡分片长度）
+    step_scale = lr / n         # 梯度下降步长系数 η / n
+
+    # 1. 前向计算：各设备在本地行分片上计算 _pred = X_s @ W
+    pred = matmul_shards(cluster, "_pred", x, w)
+
+    # 2. 计算残差：各设备在本地分片上逐元素计算 _res = _pred - y
+    res = map_shards(cluster, "_res", lambda p, target: p - target, pred, y)
+
+    # 3. 局部梯度：每张卡用本卡的 X_s 和 R_s 计算局部梯度 _grad = X_s^T @ R_s
+    x_name = x["name"]
+    for device in cluster.devices:
+        device.run("_grad", lambda xs, rs: xs.T @ rs, x_name, "_res")
+
+    # 4. 梯度同步：对所有设备上的 _grad 原地执行 all-reduce 求和，使每张卡得到完全一致的全局梯度 G
+    allreduce_sum(cluster, "_grad")
+
+    # 5. 参数更新：每张卡独立用相同的全局梯度更新本地权重副本 W <- W - (η / n) * G
+    w_name = w["name"]
+    for device in cluster.devices:
+        device.run(w_name, lambda weight, grad: weight - step_scale * grad, w_name, "_grad")
+
+    # 6. 计算更新前的损失：L = (1 / 2n) * sum(R^2)
+    sq = map_shards(cluster, "_sq", lambda r: r * r, res)              # 逐元素平方 _sq = _res^2
+    rowsq = reduce_shards(cluster, "_rowsq", sq, axis=1, op="sum")     # 沿特征维（非分片轴）求和，无跨卡通信
+    reduce_shards(cluster, "_loss", rowsq, axis=0, op="sum")           # 沿样本维（分片轴）归约到 device 0
+    loss = float(cluster.devices[0].buffers["_loss"].item()) / (2 * n) # 取出标量并除以 2n 得到 Python float 损失
+
+    # 7. 清理本步创建的 6 个临时缓冲（_loss 仅存在于 device 0，因此先判断存在再释放）
+    temps = ("_pred", "_res", "_grad", "_sq", "_rowsq", "_loss")
+    for device in cluster.devices:
+        for tmp in temps:
+            if tmp in device.buffers:
+                device.free(tmp)
+
+    return loss
 

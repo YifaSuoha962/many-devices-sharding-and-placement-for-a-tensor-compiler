@@ -21,7 +21,7 @@ python scaffold.py
 - [x] **9.** matmul_shards
 - [x] **10.** place_graph
 - [x] **11.** allreduce_sum
-- [ ] **12.** train_step
+- [x] **12.** train_step
 
 ---
 
