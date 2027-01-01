@@ -281,8 +281,48 @@ def reshard(cluster, t, axis, bounds=None):
     t["bounds"] = bounds    # 原地更新 handle 的分片边界为新边界
     return t                # 返回更新后的 handle
 
-# Step 7 - map_shards (not yet solved)
-# TODO: implement
+# Step 7 - map_shards
+import numpy as np  # 导入 NumPy（本函数主要依赖设备内核与 handle 操作）
+
+
+def map_shards(cluster, out, fn, *tensors):
+    """Run the elementwise kernel fn on every device and return the handle of the result."""
+    # 1. 合法性校验（必须在任何拷贝或内核执行之前完成）
+    sharded = []  # 收集所有布局为 "sharded" 的操作数 handle
+    for t in tensors:  # 按参数顺序遍历所有操作数
+        if t["layout"] == "single":  # 若存在未分片/未复制的单卡张量，直接报错
+            raise ValueError(f"Operand {t['name']!r} has layout 'single'; scatter or replicate it first")
+        if t["layout"] == "sharded":  # 记录所有分片张量
+            sharded.append(t)
+
+    # 若存在至少一个分片操作数，以第一个分片操作数为基准校验形状一致性
+    ref = sharded[0] if sharded else None  # 第一个 sharded 操作数作为对齐参考
+    if ref is not None:
+        for t in sharded[1:]:  # 检查其余每个分片操作数的全局形状是否与参考一致
+            if t["shape"] != ref["shape"]:
+                raise ValueError(
+                    f"Sharded operand {t['name']!r} has shape {t['shape']}, "
+                    f"expected {ref['shape']} to match {ref['name']!r}"
+                )
+
+    # 2. 对齐分片：将与参考轴或边界不一致的分片操作数重切到参考布局
+    if ref is not None:
+        for t in sharded[1:]:  # 按参数顺序对其他分片操作数调用 reshard（已对齐时自动跳过）
+            reshard(cluster, t, ref["axis"], ref["bounds"])
+
+    # 3. 在集群中的每个设备上按参数顺序执行逐元素内核 fn
+    input_names = [t["name"] for t in tensors]  # 提取所有操作数在各设备上的 buffer 名称
+    for device in cluster.devices:  # 遍历每张卡，在本地分片/副本上执行同一内核
+        device.run(out, fn, *input_names)
+
+    # 4. 构造并返回输出张量的 handle
+    if ref is not None:
+        # 存在分片输入时，输出与参考分片具有相同的全局形状、分片轴和分片边界
+        return handle(out, ref["shape"], "sharded", axis=ref["axis"], bounds=list(ref["bounds"]))
+
+    # 所有输入均为 replicated 时，输出也是 replicated，其形状取自设备 0 的输出 buffer
+    out_shape = cluster.devices[0].buffers[out].shape
+    return handle(out, out_shape, "replicated")
 
 # Step 8 - reduce_shards (not yet solved)
 # TODO: implement
