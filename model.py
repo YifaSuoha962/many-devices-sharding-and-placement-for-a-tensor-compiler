@@ -324,8 +324,81 @@ def map_shards(cluster, out, fn, *tensors):
     out_shape = cluster.devices[0].buffers[out].shape
     return handle(out, out_shape, "replicated")
 
-# Step 8 - reduce_shards (not yet solved)
-# TODO: implement
+# Step 8 - reduce_shards
+import numpy as np  # 导入 NumPy，用于执行局部归约（sum/max）与逐元素合并
+
+
+def reduce_shards(cluster, out, t, axis, op="sum"):
+    """Reduce the sharded tensor behind t over axis with sum or max; return the result's handle."""
+    # 1. 校验输入布局与归约操作类型
+    if t["layout"] != "sharded":
+        raise ValueError(f"reduce_shards requires a sharded tensor, got layout={t['layout']!r}")
+    if op not in ("sum", "max"):
+        raise ValueError(f"op must be 'sum' or 'max', got {op!r}")
+
+    name = t["name"]          # 输入张量在各设备上的 buffer 名称
+    shape = t["shape"]        # 输入张量的全局形状
+    ndim = len(shape)         # 输入张量的维度数
+    shard_axis = t["axis"]    # 当前张量的分片轴
+    bounds = t["bounds"]      # 各设备的分片区间列表
+
+    # 归一化负轴索引并校验轴范围
+    if axis < 0:
+        axis += ndim
+    if not (0 <= axis < ndim):
+        raise ValueError(f"axis {axis} is out of bounds for tensor with {ndim} dimensions")
+
+    # 归约后目标轴被移除，计算输出张量的全局形状
+    out_shape = shape[:axis] + shape[axis + 1:]
+
+    # 根据 op 选择单卡局部归约函数
+    reduce_fn = (lambda a: np.sum(a, axis=axis)) if op == "sum" else (lambda a: np.max(a, axis=axis))
+
+    # 情况一：归约轴不是分片轴 —— 各设备数据完全独立，无需任何跨卡通信
+    if axis != shard_axis:
+        for device in cluster.devices:  # 每张卡直接在本地分片上执行归约内核
+            device.run(out, reduce_fn, name)
+        # 若被移除的轴在原分片轴之前，新分片轴索引需要减 1
+        new_shard_axis = shard_axis - 1 if axis < shard_axis else shard_axis
+        return handle(out, out_shape, "sharded", axis=new_shard_axis, bounds=list(bounds))
+
+    # 情况二：归约轴就是分片轴 —— 需要先局部归约，再汇总到 device 0 合并
+    # 找出所有非空分片对应的设备索引（跳过空分片，避免 np.max 对空数组报错）
+    active_devices = [i for i, (start, stop) in enumerate(bounds) if start < stop]
+    if not active_devices:  # 所有分片均为空时无法归约，抛出 ValueError
+        raise ValueError("Cannot reduce a sharded tensor where every shard is empty")
+
+    # 步骤 1：每个拥有非空分片的设备运行一次局部归约内核，结果存入 out
+    for i in active_devices:
+        cluster.devices[i].run(out, reduce_fn, name)
+
+    # 步骤 2：按设备顺序将非 0 号设备的局部结果拷贝到 device 0 的临时缓冲，并释放源端缓冲
+    partial_names = []  # 记录 device 0 上参与最终合并的输入缓冲名（严格按设备升序）
+    temps = []          # 记录 device 0 上需要释放的临时缓冲名
+    for i in active_devices:
+        if i == 0:
+            partial_names.append(out)  # device 0 自己的局部结果就在本地 out 中
+        else:
+            tmp = f"{out}@{i}"         # 构造临时缓冲名
+            cluster.copy(i, 0, out, dst_name=tmp)  # 将设备 i 的局部结果拷贝到 device 0
+            cluster.devices[i].free(out)           # 拷贝完成后立即释放设备 i 上的局部结果
+            partial_names.append(tmp)              # 按设备顺序加入合并输入列表
+            temps.append(tmp)                      # 记录为待释放临时缓冲
+
+    # 定义严格从左到右折叠的合并函数：((p0 ⊕ p1) ⊕ p2) ...
+    def combine(*parts):
+        acc = parts[0]  # 以第一个局部结果作为累加初值
+        for p in parts[1:]:  # 按设备顺序依次从左向右折叠
+            acc = (acc + p) if op == "sum" else np.maximum(acc, p)
+        return acc
+
+    # 步骤 3：在 device 0 上运行合并内核（即使只有 1 个局部结果也要执行），并释放所有临时缓冲
+    cluster.devices[0].run(out, combine, *partial_names)
+    for tmp in temps:
+        cluster.devices[0].free(tmp)
+
+    # 步骤 4：返回位于 device 0 的单卡张量 handle
+    return handle(out, out_shape, "single", device=0)
 
 # Step 9 - matmul_shards (not yet solved)
 # TODO: implement
