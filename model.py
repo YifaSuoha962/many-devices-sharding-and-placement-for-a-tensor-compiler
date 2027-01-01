@@ -105,8 +105,48 @@ def shard_bounds(n, k):
         start = stop
     return bounds
 
-# Step 4 - scatter (not yet solved)
-# TODO: implement
+# Step 4 - scatter
+import numpy as np
+
+
+def handle(name, shape, layout, axis=None, bounds=None, device=None):
+    return {"name": name, "shape": tuple(shape), "layout": layout, "axis": axis, "bounds": bounds, "device": device}
+
+
+def axis_slice(ndim, axis, start, stop):
+    return tuple(slice(start, stop) if d == axis else slice(None) for d in range(ndim))
+
+
+def scatter(cluster, name, axis=0, home=0):
+    """Cut the buffer on device home into one shard per device and return a sharded handle."""
+    buf = cluster.devices[home].buffers[name]
+    shape = buf.shape
+    ndim = buf.ndim
+    if axis < 0:
+        axis += ndim
+
+    bounds = shard_bounds(shape[axis], len(cluster.devices))
+
+    for i, (start, stop) in enumerate(bounds):
+        if i != home:
+            region = axis_slice(ndim, axis, start, stop)
+            cluster.copy(home, i, name, region=region)
+
+    home_start, home_stop = bounds[home]
+    cluster.copy(home, home, name, region=axis_slice(ndim, axis, home_start, home_stop))
+
+    return handle(name, shape, "sharded", axis=axis, bounds=bounds)
+
+
+def replicate(cluster, name, home=0):
+    """Copy the buffer on device home to every other device and return a replicated handle."""
+    shape = cluster.devices[home].buffers[name].shape
+
+    for i in range(len(cluster.devices)):
+        if i != home:
+            cluster.copy(home, i, name)
+
+    return handle(name, shape, "replicated")
 
 # Step 5 - gather (not yet solved)
 # TODO: implement
