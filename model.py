@@ -51,8 +51,44 @@ class Device:
         self.kernels += 1
         self.bytes_computed += in_bytes + self.buffers[out].nbytes
 
-# Step 2 - Cluster (not yet solved)
-# TODO: implement
+# Step 2 - Cluster
+import numpy as np
+
+
+class Cluster:
+    """n simulated devices and the counted copies between them."""
+
+    def __init__(self, n, mem_limit):
+        self.devices = [Device(f"gpu{i}", mem_limit) for i in range(n)]
+        self.bytes_moved = 0
+        self.copies = 0
+        self.log = []
+
+    def copy(self, src, dst, name, dst_name=None, region=None):
+        """Copy a buffer (or a region of it) from device src to device dst."""
+        buf = self.devices[src].buffers[name]
+        data = buf[region] if region is not None else buf
+        target_name = name if dst_name is None else dst_name
+
+        self.devices[dst].alloc(target_name, data)
+        nbytes = self.devices[dst].buffers[target_name].nbytes
+
+        if src != dst:
+            self.bytes_moved += nbytes
+            self.copies += 1
+            self.log.append((src, dst, name, nbytes))
+
+        return nbytes
+
+    def stats(self):
+        """Return bytes_moved, copies, bytes_computed, kernels and peak."""
+        return {
+            "bytes_moved": self.bytes_moved,
+            "copies": self.copies,
+            "bytes_computed": sum(d.bytes_computed for d in self.devices),
+            "kernels": sum(d.kernels for d in self.devices),
+            "peak": [d.peak for d in self.devices],
+        }
 
 # Step 3 - shard_bounds (not yet solved)
 # TODO: implement
